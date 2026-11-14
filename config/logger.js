@@ -4,8 +4,14 @@ const logger = winston.createLogger({
   level: process.env.NODE_ENV === "development" ? "debug" : "info",
   format: winston.format.combine(
     winston.format.timestamp(),
-    winston.format.printf(({ level, message, timestamp }) => {
-      return `${timestamp} [${level.toUpperCase()}]: ${message}`;
+    winston.format.splat(),
+    winston.format.printf(({ level, message, timestamp, ...metadata }) => {
+      const details = Object.keys(metadata).length > 0
+        ? ` ${JSON.stringify(metadata, (_key, value) => value instanceof Error
+          ? { name: value.name, message: value.message, stack: value.stack }
+          : value)}`
+        : '';
+      return `${timestamp} [${level.toUpperCase()}]: ${message}${details}`;
     })
   ),
   transports: [

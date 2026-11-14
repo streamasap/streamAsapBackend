@@ -9,7 +9,10 @@ const User = sequelize.define("User", {
     joinDate: { type: DataTypes.DATE, defaultValue: DataTypes.NOW, },
     country: { type: DataTypes.STRING, allowNull: false, },
     status: { type: DataTypes.ENUM("Active", "Suspended", "Pending"), defaultValue: "Pending", },
+    subStatus: { type: DataTypes.ENUM("Free", "PaidUser", "PaidProd"), defaultValue: "Free", },
     role: { type: DataTypes.ENUM("user", "producer"), allowNull: false, defaultValue: "user", },
+    deviceKey: { type: DataTypes.STRING, allowNull: true, },
+    lastIp: { type: DataTypes.STRING, allowNull: true, },
 }, {
     tableName: "users",
     timestamps: true,
