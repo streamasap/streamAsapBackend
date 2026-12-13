@@ -1,6 +1,7 @@
 import dotenv from 'dotenv';
 import express from 'express';
 import jwt from 'jsonwebtoken';
+import { Readable } from 'node:stream';
 
 import logger from "../config/logger.js";
 import { User } from "../config/models.js";
@@ -13,13 +14,301 @@ const router = express.Router();
 
 const MOVIEZONE_BASE_URL = process.env.MOVIEZONE_BASE_URL;
 const MOVIEZONE_API_KEY = process.env.MOVIEZONE_API_KEY;
+const MOVIEBOX_SERVICE_URL = (process.env.MOVIEBOX_SERVICE_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+let movieBoxServiceCookie = null;
+let movieBoxSessionBootstrapPromise = null;
 
 // Cache TTL Configurations (in seconds)
 const TTL_HOME = 15 * 60;          // 15 Minutes for Home Catalog
 const TTL_TITLE = 60 * 60;         // 1 Hour for Title Metadata
 const TTL_SEASONS = 2 * 60 * 60;    // 2 Hours for Season Episode Lists
 const TTL_STREAMS = 5 * 60;        // 5 Minutes for verified playable stream links
+const TTL_MOVIEBOX_CATALOG = 24 * 60 * 60;
 const STREAM_PROVIDER_TIMEOUT_MS = 45_000;
+const movieBoxFeedRequests = new Map();
+
+function updateMovieBoxServiceCookie(response) {
+  const setCookie = response.headers.get('set-cookie') || '';
+  const match = setCookie.match(/(?:^|[,;]\s*)session_id=([^;]+)/);
+  if (match) movieBoxServiceCookie = `session_id=${match[1]}`;
+}
+
+function getMovieBoxDownloadResponseMetadata(response) {
+  const disposition = response.headers.get('content-disposition') || '';
+  const filenameMatch = disposition.match(/filename\*?=(?:UTF-8'')?['"]?([^;'"]+)/i);
+  let filename = filenameMatch?.[1] || null;
+  if (filename) {
+    try { filename = decodeURIComponent(filename); } catch {}
+    filename = filename.split(/[\\/]/).pop().replace(/[\u0000-\u001f]/g, '').slice(0, 140) || null;
+  }
+  const rawLength = response.headers.get('content-length');
+  const contentLength = rawLength && /^\d+$/.test(rawLength) ? Number(rawLength) : null;
+  return {
+    status: response.status,
+    contentType: response.headers.get('content-type') || null,
+    contentLength,
+    contentRange: response.headers.get('content-range') || null,
+    filename,
+    acceptRanges: response.headers.get('accept-ranges') || null,
+  };
+}
+
+async function ensureMovieBoxServiceSession() {
+  if (movieBoxServiceCookie) return;
+  if (!movieBoxSessionBootstrapPromise) {
+    movieBoxSessionBootstrapPromise = (async () => {
+      const response = await fetch(`${MOVIEBOX_SERVICE_URL}/trending`);
+      updateMovieBoxServiceCookie(response);
+      if (!response.ok) throw new Error(`MovieBox session bootstrap failed (${response.status})`);
+      await response.arrayBuffer();
+    })().finally(() => {
+      movieBoxSessionBootstrapPromise = null;
+    });
+  }
+  await movieBoxSessionBootstrapPromise;
+}
+
+async function requestMovieBoxService(path, options = {}) {
+  await ensureMovieBoxServiceSession();
+
+  const headers = new Headers(options.headers || {});
+  if (movieBoxServiceCookie) headers.set('Cookie', movieBoxServiceCookie);
+  const response = await fetch(`${MOVIEBOX_SERVICE_URL}${path}`, { ...options, headers });
+  updateMovieBoxServiceCookie(response);
+  return response;
+}
+
+const MOVIEBOX_EXCLUDED_SECTION = /banner[\s_-]*africa|short[\s_-]*drama|clubs?|football|trending[\s_-]*music|first[\s_-]*words|numbers?|life[\s_-]*skills/i;
+
+function getMovieBoxSections(payload) {
+  const data = payload?.data;
+  const sections = Array.isArray(data?.list)
+    ? data.list
+    : Array.isArray(data?.items)
+      ? data.items
+      : Array.isArray(data)
+        ? data
+        : [];
+  if (sections.some((section) =>
+    ['items', 'list', 'subjects', 'movieList'].some((key) => Array.isArray(section?.[key]) && section[key].length > 0)
+  )) {
+    return sections;
+  }
+  return sections.length ? [{ title: 'Content', items: sections }] : [];
+}
+
+function getMovieBoxSectionItems(section) {
+  return section?.items || section?.list || section?.subjects || section?.movieList || [];
+}
+
+function normalizeMovieBoxItem(item, sectionName = '') {
+  if (!item || typeof item !== 'object') return null;
+  const id = String(item.subjectId || item.id || '').trim();
+  const poster = item.poster || item.backdrop || item.cover || item.thumbnail || '';
+  if (!id) return null;
+  const year = item.year ?? item.releaseTime;
+  return {
+    ...item,
+    id,
+    subjectId: id,
+    movieboxId: id,
+    provider: 'moviebox',
+    title: item.title || item.name || 'Untitled',
+    name: item.name || item.title || 'Untitled',
+    category: item.category || sectionName,
+    genre: item.genre || item.genres || '',
+    countryName: item.countryName || item.country || '',
+    language: item.language || '',
+    poster,
+    backdrop: item.backdrop || poster,
+    thumbnail: item.thumbnail || poster,
+    overview: item.overview || item.description || '',
+    year: year == null || year === 'N/A' ? '' : String(year).slice(0, 4),
+    score: item.score ?? item.imdbRating ?? null,
+    subjectType: Number(item.subjectType ?? 1) || 1,
+  };
+}
+
+function flattenMovieBoxFeed(payload, itemFilter = () => true, sectionFilter = () => true) {
+  const items = [];
+  const seen = new Set();
+  for (const section of getMovieBoxSections(payload)) {
+    const sectionName = String(section?.title || section?.name || section?.type || '');
+    if (MOVIEBOX_EXCLUDED_SECTION.test(sectionName) || !sectionFilter(sectionName, section)) continue;
+    const entries = getMovieBoxSectionItems(section);
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      const raw = entry?.subject || entry;
+      if (!raw || typeof raw !== 'object' || String(raw.type || '').toUpperCase() === 'BANNER' || !itemFilter(raw, sectionName)) continue;
+      const normalized = normalizeMovieBoxItem(raw, sectionName);
+      if (!normalized || seen.has(normalized.id)) continue;
+      seen.add(normalized.id);
+      items.push(normalized);
+    }
+  }
+  return items;
+}
+
+function movieBoxGenreHas(item, genre) {
+  const raw = item?.genre ?? item?.genres ?? item?.genre_ids ?? item?.genreIds ?? [];
+  const values = Array.isArray(raw) ? raw : [raw];
+  const tokens = values.flatMap((value) => {
+    if (value && typeof value === 'object') value = value.name || value.title || '';
+    return String(value || '').toLowerCase().split(/[,/|&]+/).map((token) => token.trim()).filter(Boolean);
+  });
+  return tokens.includes(genre.toLowerCase());
+}
+
+const MOVIEBOX_FEEDS = {
+  home: '/home',
+  asian: '/asian',
+  western: '/western',
+  nollywood: '/nollywood',
+  movies: '/movies',
+  anime: '/anime',
+};
+
+const MOVIEBOX_CATEGORY_FEED = {
+  globalHits: 'home',
+  western: 'western',
+  kdrama: 'asian',
+  action: 'home',
+  anime: 'anime',
+  nollywood: 'nollywood',
+  romance: 'movies',
+};
+
+async function getCachedMovieBoxFeed(feedKey, page) {
+  const cacheKey = `moviebox:catalog:v2:${feedKey}:page:${page}`;
+  const cached = await redis.get(cacheKey);
+  if (cached) {
+    try {
+      return JSON.parse(cached);
+    } catch {
+      await redis.del(cacheKey);
+    }
+  }
+
+  const pendingKey = `${feedKey}:${page}`;
+  if (movieBoxFeedRequests.has(pendingKey)) return movieBoxFeedRequests.get(pendingKey);
+
+  const request = (async () => {
+    const path = `${MOVIEBOX_FEEDS[feedKey]}?page=${page}`;
+    const response = await requestMovieBoxService(path);
+    const payload = await response.json();
+    if (!response.ok || Number(payload?.code) !== 0) {
+      throw new Error(`MovieBox ${feedKey} page ${page} failed (${response.status}).`);
+    }
+    // Cache the complete service response. Frontend chunking happens only after this point.
+    await redis.set(cacheKey, JSON.stringify(payload), 'EX', TTL_MOVIEBOX_CATALOG);
+    return payload;
+  })().finally(() => movieBoxFeedRequests.delete(pendingKey));
+
+  movieBoxFeedRequests.set(pendingKey, request);
+  return request;
+}
+
+function getMovieBoxCategoryItems(category, payload) {
+  switch (category) {
+    case 'globalHits':
+    case 'western':
+    case 'anime':
+    case 'nollywood':
+      return flattenMovieBoxFeed(payload);
+    case 'kdrama':
+      return flattenMovieBoxFeed(payload, (item, sectionName) =>
+        /k[\s-]*drama|korean[\s-]*drama/i.test(sectionName) ||
+        /korea|south korea/i.test(String(item.countryName || item.country || '')));
+    case 'action':
+      return flattenMovieBoxFeed(payload).filter((item) =>
+        movieBoxGenreHas(item, 'action') && Number(item.subjectType) === 1);
+    case 'romance':
+      return flattenMovieBoxFeed(payload).filter((item) => movieBoxGenreHas(item, 'romance'));
+    default:
+      return [];
+  }
+}
+
+function makeMovieBoxCategoryChunk(category, sourcePage, offset, pageSize, payload) {
+  const items = getMovieBoxCategoryItems(category, payload);
+  const safeOffset = Math.max(0, offset);
+  const chunk = items.slice(safeOffset, safeOffset + pageSize);
+  const consumed = safeOffset + chunk.length;
+  const hasRemainder = consumed < items.length;
+  const sourceHasItems = getMovieBoxSections(payload).some((section) => {
+    const entries = getMovieBoxSectionItems(section);
+    return Array.isArray(entries) && entries.length > 0;
+  });
+  return {
+    items: chunk,
+    page: sourcePage,
+    pageSize,
+    nextCursor: hasRemainder
+      ? { sourcePage, offset: consumed }
+      : { sourcePage: sourcePage + 1, offset: 0 },
+    // Probe the following upstream page only after the current cached page is consumed.
+    hasMore: hasRemainder || sourceHasItems,
+  };
+}
+
+function normalizeMovieBoxHeroItems(feeds) {
+  const horrorOrNew = flattenMovieBoxFeed(feeds.home, (item, sectionName) =>
+    movieBoxGenreHas(item, 'horror') || /new[\s-]*release|latest|newest/i.test(sectionName) || item.isNew || item.newRelease);
+  const categoryLists = [
+    feeds.topPicks.kdrama.items,
+    feeds.topPicks.anime.items,
+    feeds.topPicks.action.items,
+    feeds.topPicks.romance.items,
+    feeds.topPicks.nollywood.items,
+    horrorOrNew,
+  ];
+  const selected = [];
+  const seen = new Set();
+  for (const list of categoryLists) {
+    const item = list.find((candidate) =>
+      !seen.has(candidate.id) && (candidate.backdrop || candidate.thumbnail || candidate.poster)
+    );
+    if (!item) continue;
+    seen.add(item.id);
+    selected.push(item);
+  }
+  return selected;
+}
+
+async function loadMovieBoxTopPicks(pageSize = 24, sourcePage = 1) {
+  const responses = await Promise.all(Object.keys(MOVIEBOX_FEEDS).map(async (key) => {
+    try {
+      const payload = await getCachedMovieBoxFeed(key, sourcePage);
+      return {
+        key,
+        payload,
+        status: 200,
+      };
+    } catch (error) {
+      return { key, payload: null, status: 0, error: error?.message || 'Request failed' };
+    }
+  }));
+  const feeds = Object.fromEntries(responses.map(({ key, payload }) => [key, payload]));
+  const availableFeeds = Object.values(feeds).filter(Boolean).length;
+  if (availableFeeds === 0) throw new Error('All MovieBox catalog feeds failed.');
+
+  const topPicks = Object.fromEntries(Object.keys(MOVIEBOX_CATEGORY_FEED).map((category) => {
+    const feedKey = MOVIEBOX_CATEGORY_FEED[category];
+    return [category, makeMovieBoxCategoryChunk(category, sourcePage, 0, pageSize, feeds[feedKey])];
+  }));
+  return {
+    topPicks,
+    trending: normalizeMovieBoxHeroItems({ home: feeds.home, topPicks }),
+    failedFeeds: responses.filter(({ payload }) => !payload).map(({ key }) => key),
+  };
+}
+
+async function loadMovieBoxCategoryChunk(category, sourcePage, offset, pageSize) {
+  const feedKey = MOVIEBOX_CATEGORY_FEED[category];
+  if (!feedKey) throw new Error('Unknown MovieBox catalog category.');
+  const payload = await getCachedMovieBoxFeed(feedKey, sourcePage);
+  return makeMovieBoxCategoryChunk(category, sourcePage, offset, pageSize, payload);
+}
 
 function summarizeStreamUrl(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
@@ -507,9 +796,16 @@ router.get('/movies/home', async (req, res) => {
       });
     }
 
+    // Normalize genre IDs → human-readable names on the trending list before
+    // caching so every consumer (TopPicks, Home screen) gets clean genre text.
+    const rawTrending = payload.data?.trending;
+    const normalizedTrending = Array.isArray(rawTrending)
+      ? rawTrending.map(normalizeItemGenre)
+      : rawTrending;
+
     const responsePayload = {
       success: true,
-      data: payload.data,
+      data: { ...payload.data, trending: normalizedTrending },
     };
 
     // Store in Redis (15 mins TTL)
@@ -522,6 +818,388 @@ router.get('/movies/home', async (req, res) => {
       success: false,
       message: 'Server failed to connect to MovieZone API',
     });
+  }
+});
+
+// GET /api/movies/trending?offset=0&limit=18&genre=Action
+// MovieZone documents /home without paging, so page its complete trending list
+// here while preserving the existing /movies/home contract for other screens.
+router.get('/movies/trending', async (req, res) => {
+  const offsetValue = Number.parseInt(String(req.query.offset ?? '0'), 10);
+  const limitValue = Number.parseInt(String(req.query.limit ?? '18'), 10);
+  const offset = Number.isFinite(offsetValue) ? Math.max(0, offsetValue) : 0;
+  const limit = Number.isFinite(limitValue) ? Math.min(18, Math.max(1, limitValue)) : 18;
+  const genreValue = String(req.query.genre || '').trim();
+  const genre = genreValue.toLowerCase() === 'all' ? '' : genreValue;
+  const cacheKey = 'moviezone:home';
+
+  try {
+    let homePayload = null;
+    const cachedHome = await redis.get(cacheKey);
+    if (cachedHome) homePayload = JSON.parse(cachedHome);
+
+    if (!homePayload) {
+      const response = await fetch(`${MOVIEZONE_BASE_URL}/home`, {
+        headers: { 'X-API-Key': MOVIEZONE_API_KEY },
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        return res.status(response.status).json({
+          success: false,
+          message: payload.message || 'MovieZone API Error',
+        });
+      }
+
+      const rawTrending = payload.data?.trending;
+      const normalizedTrending = Array.isArray(rawTrending)
+        ? rawTrending.map(normalizeItemGenre)
+        : [];
+      homePayload = { success: true, data: { ...payload.data, trending: normalizedTrending } };
+      await redis.set(cacheKey, JSON.stringify(homePayload), 'EX', TTL_HOME);
+    }
+
+    const trending = Array.isArray(homePayload?.data?.trending) ? homePayload.data.trending : [];
+    const filtered = genre ? trending.filter((item) => itemMatchesGenre(item, genre)) : trending;
+    const items = filtered.slice(offset, offset + limit);
+    const hasMore = offset + items.length < filtered.length;
+    return res.status(200).json({
+      status: 'success',
+      success: true,
+      data: {
+        items,
+        pagination: {
+          offset,
+          limit,
+          total: filtered.length,
+          hasMore,
+          nextOffset: hasMore ? offset + items.length : null,
+        },
+      },
+    });
+  } catch (error) {
+    logger.error('Error fetching paged trending catalog:', error);
+    return res.status(500).json({ success: false, message: 'Server failed to load trending titles' });
+  }
+});
+
+// Fetch each MovieBox feed concurrently and return one page for every Top Picks tab.
+router.get('/movies/moviebox/catalog', async (req, res) => {
+  const pageValue = Number.parseInt(String(req.query.page ?? '1'), 10);
+  const pageSizeValue = Number.parseInt(String(req.query.pageSize ?? '24'), 10);
+  const page = Number.isFinite(pageValue) ? Math.max(1, pageValue) : 1;
+  const pageSize = Number.isFinite(pageSizeValue) ? Math.min(24, Math.max(1, pageSizeValue)) : 24;
+
+  try {
+    const category = typeof req.query.category === 'string' ? req.query.category : '';
+    if (category) {
+      const sourcePageValue = Number.parseInt(String(req.query.sourcePage ?? '1'), 10);
+      const offsetValue = Number.parseInt(String(req.query.offset ?? '0'), 10);
+      const sourcePage = Number.isFinite(sourcePageValue) ? Math.max(1, sourcePageValue) : 1;
+      const offset = Number.isFinite(offsetValue) ? Math.max(0, offsetValue) : 0;
+      const categoryPage = await loadMovieBoxCategoryChunk(category, sourcePage, offset, pageSize);
+      return res.status(200).json({ success: true, data: { category, categoryPage } });
+    }
+
+    const catalog = await loadMovieBoxTopPicks(pageSize, page);
+    if (catalog.failedFeeds.length > 0) {
+      logger.warn('[MovieBox] Some catalog feeds failed', { failedFeeds: catalog.failedFeeds, page });
+    }
+    logger.info('[MovieBox] Aggregated catalog page ready', {
+      page,
+      pageSize,
+      heroCount: catalog.trending.length,
+      categories: Object.fromEntries(Object.entries(catalog.topPicks).map(([key, value]) => [key, value.items.length])),
+    });
+    return res.status(200).json({
+      success: true,
+      data: {
+        trending: catalog.trending,
+        topPicks: catalog.topPicks,
+        page,
+        pageSize,
+        failedFeeds: catalog.failedFeeds,
+      },
+    });
+  } catch (error) {
+    logger.error('[MovieBox] Aggregated catalog request failed', { page, error: error?.message });
+    return res.status(502).json({ success: false, message: 'MovieBox catalog is unavailable.' });
+  }
+});
+
+// Keep the existing hero endpoint compatible while sharing the aggregate fetch.
+router.get('/movies/moviebox/trending', async (_req, res) => {
+  try {
+    const response = await requestMovieBoxService('/trending');
+    const payload = await response.json();
+    if (!response.ok || Number(payload?.code) !== 0) throw new Error(`MovieBox trending failed (${response.status})`);
+    const rawItems = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload?.data?.items) ? payload.data.items : [];
+    const seen = new Set();
+    const items = [];
+    for (const raw of rawItems) {
+      const item = normalizeMovieBoxItem(raw);
+      if (!item || !(item.poster || item.thumbnail || item.backdrop) || seen.has(item.id)) continue;
+      seen.add(item.id);
+      items.push(item);
+      if (items.length === 6) break;
+    }
+    return res.status(200).json({ success: true, data: { items } });
+  } catch (error) {
+    logger.error('[MovieBox] Trending Now request error', { error: error?.message });
+    return res.status(502).json({ success: false, message: 'MovieBox trending is unavailable.' });
+  }
+});
+
+// Search pages stay uncached in Redis; the app persists full provider pages locally.
+router.get('/movies/moviebox/search', async (req, res) => {
+  const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const genre = typeof req.query.genre === 'string' ? req.query.genre.trim() : '';
+  const pageValue = Number.parseInt(String(req.query.page ?? '1'), 10);
+  const page = Number.isFinite(pageValue) ? Math.max(1, pageValue) : 1;
+  if (!query && !genre) return res.status(400).json({ success: false, message: 'A query or genre is required.' });
+  try {
+    const path = query
+      ? `/search?q=${encodeURIComponent(query)}&page=${page}`
+      : `/filter?genre=${encodeURIComponent(genre)}&page=${page}`;
+    const response = await requestMovieBoxService(path);
+    const payload = await response.json();
+    if (!response.ok || Number(payload?.code) !== 0) throw new Error(`MovieBox search page ${page} failed (${response.status})`);
+    const rawItems = Array.isArray(payload?.data?.items) ? payload.data.items : [];
+    let items = rawItems.map((item) => normalizeMovieBoxItem(item)).filter(Boolean);
+    if (query && genre && genre.toLowerCase() !== 'all') items = items.filter((item) => movieBoxGenreHas(item, genre));
+    return res.status(200).json({
+      success: true,
+      data: {
+        items,
+        page: Number(payload?.data?.page) || page,
+        nextPage: Number(payload?.data?.nextPage) || page + 1,
+        hasMore: Boolean(payload?.data?.hasMore),
+      },
+    });
+  } catch (error) {
+    logger.error('[MovieBox] Search request error', { page, genre, error: error?.message });
+    return res.status(502).json({ success: false, message: 'MovieBox search is unavailable.' });
+  }
+});
+
+router.get('/movies/moviebox/titles/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const response = await requestMovieBoxService(`/detail/${encodeURIComponent(id)}`);
+    const payload = await response.json();
+    const raw = payload?.data;
+    if (!response.ok || Number(payload?.code) !== 0 || !raw || typeof raw !== 'object') {
+      return res.status(response.ok ? 404 : response.status).json({
+        status: 'error',
+        message: payload?.detail || payload?.msg || 'MovieBox title details are unavailable.',
+      });
+    }
+
+    const poster = raw.poster || raw.cover || raw.thumbnail || '';
+    const subject = {
+      ...raw,
+      id: String(raw.subjectId || raw.id || id),
+      movieboxId: String(raw.subjectId || raw.id || id),
+      title: raw.title || raw.name || 'Untitled',
+      name: raw.name || raw.title || 'Untitled',
+      backdrop: poster,
+      thumbnail: poster,
+      overview: raw.overview || raw.description || '',
+      year: raw.year || raw.releaseTime || '',
+      subjectType: Number(raw.subjectType || 1),
+    };
+    return res.status(200).json({ status: 'success', data: { subject, resource: {} } });
+  } catch (error) {
+    logger.error('[MovieBox] Title detail request error', { titleId: id, error: error?.message });
+    return res.status(502).json({ status: 'error', message: 'MovieBox title details are unavailable.' });
+  }
+});
+
+router.get('/movies/moviebox/streams/:id', async (req, res) => {
+  const { id } = req.params;
+  const season = Number(req.query.season) || 1;
+  const episode = Number(req.query.episode) || 1;
+  const quality = String(req.query.quality || '1080p');
+  const attempt = Number(req.get('x-stream-attempt')) || null;
+  const requestId = req.get('x-stream-request-id') || null;
+  const startedAt = Date.now();
+  const query = new URLSearchParams({ season: String(season), episode: String(episode), quality });
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), STREAM_PROVIDER_TIMEOUT_MS);
+    let response;
+    let payload;
+    try {
+      response = await requestMovieBoxService(`/stream/${encodeURIComponent(id)}?${query}`, { signal: controller.signal });
+      payload = await response.json();
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    const data = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
+    const url = typeof data?.url === 'string' ? data.url.trim() : '';
+    if (!response.ok || !url) {
+      const message = payload?.detail || payload?.message || 'MovieBox did not return a playable stream URL.';
+      logger.info('[MovieBox] Stream provider response', {
+        titleId: id, requestId, attempt, season, episode, quality,
+        httpStatus: response.status, state: url ? 'ready' : 'unavailable',
+        sourceCount: 0, durationMs: Date.now() - startedAt, message,
+      });
+      return res.status(response.ok ? 200 : (response.status >= 500 ? 503 : response.status)).json({
+        status: response.ok ? 'unavailable' : 'error',
+        retryable: !response.ok && response.status >= 500,
+        retryAfterMs: 4000,
+        message,
+      });
+    }
+
+    const source = {
+      provider: 'MovieBox',
+      url,
+      quality: data.quality || quality,
+      format: data.isHls ? 'hls' : (url.toLowerCase().includes('.mpd') ? 'dash' : 'mp4'),
+      codec: data.codec || null,
+      headers: data.headers && typeof data.headers === 'object' ? data.headers : {},
+      canStream: true,
+      active: true,
+      status: 'ready',
+    };
+    logger.info('[MovieBox] Stream provider response', {
+      titleId: id, requestId, attempt, season, episode, quality,
+      httpStatus: response.status, state: 'ready', sourceCount: 1,
+      sources: [{ provider: source.provider, quality: source.quality, url: source.url }],
+      durationMs: Date.now() - startedAt,
+    });
+    return res.status(200).json({ status: 'ready', data: { sources: [source], duration: data.duration } });
+  } catch (error) {
+    const timedOut = error?.name === 'AbortError';
+    logger.warn('[MovieBox] Stream request failed', {
+      titleId: id, requestId, attempt, season, episode, quality, timedOut,
+      durationMs: Date.now() - startedAt, error: error?.message || 'Unknown MovieBox error',
+    });
+    return res.status(503).json({
+      status: 'error', retryable: true, retryAfterMs: 4000,
+      message: timedOut ? 'MovieBox stream request timed out.' : 'MovieBox stream request failed.',
+    });
+  }
+});
+
+router.get('/movies/moviebox/episodes/:id', async (req, res) => {
+  try {
+    const response = await requestMovieBoxService(`/episodes/${encodeURIComponent(req.params.id)}`);
+    const payload = await response.json();
+    const rawSeasons = Array.isArray(payload?.data?.seasons) ? payload.data.seasons : [];
+    if (!response.ok || Number(payload?.code) !== 0) {
+      return res.status(response.status || 502).json({ status: 'error', message: payload?.detail || 'MovieBox episode list is unavailable.' });
+    }
+    const seasons = rawSeasons.map((season) => ({
+      seasonNumber: Number(season.seasonNumber || season.season || season.se) || 1,
+      episodes: (Array.isArray(season.episodes) ? season.episodes : []).map((episode) => ({
+        id: episode.id,
+        episode: Number(episode.episodeNumber || episode.episode || episode.ep),
+        season: Number(season.seasonNumber || season.season || season.se) || 1,
+        title: episode.title || `Episode ${episode.episodeNumber || episode.episode || ''}`,
+        runtime: Number(episode.runtime) || undefined,
+      })).filter((episode) => Number.isInteger(episode.episode) && episode.episode > 0),
+    }));
+    return res.status(200).json({ status: 'success', data: { seasons } });
+  } catch (error) {
+    logger.error('[MovieBox] Episode list request error', { titleId: req.params.id, error: error?.message });
+    return res.status(502).json({ status: 'error', message: 'MovieBox episode list is unavailable.' });
+  }
+});
+
+router.get('/movies/moviebox/download-info/:id', async (req, res) => {
+  const query = new URLSearchParams({
+    season: String(Number(req.query.season) || 1),
+    episode: String(Number(req.query.episode) || 1),
+    quality: String(req.query.quality || '720p'),
+  });
+  try {
+    const response = await requestMovieBoxService(`/download-info/${encodeURIComponent(req.params.id)}?${query}`);
+    const payload = await response.json();
+    if (!response.ok || Number(payload?.code) !== 0) {
+      logger.warn('[MovieBox] Download metadata response', {
+        titleId: req.params.id,
+        quality: query.get('quality'),
+        responseStatus: response.status,
+        responseContentType: response.headers.get('content-type') || null,
+        format: payload?.data?.format || null,
+        sizeBytes: Number(payload?.data?.sizeBytes) || null,
+        sizeAvailable: Boolean(payload?.data?.sizeAvailable),
+      });
+      return res.status(response.status || 502).json({ status: 'error', message: payload?.detail || 'Download size is unavailable.' });
+    }
+    logger.info('[MovieBox] Download metadata response', {
+      titleId: req.params.id,
+      quality: query.get('quality'),
+      responseStatus: response.status,
+      responseContentType: response.headers.get('content-type') || null,
+      format: payload.data?.format || null,
+      sizeBytes: Number(payload.data?.sizeBytes) || null,
+      sizeAvailable: Boolean(payload.data?.sizeAvailable),
+    });
+    return res.status(200).json({ status: 'success', data: payload.data || {} });
+  } catch (error) {
+    logger.warn('[MovieBox] Download size lookup failed', { titleId: req.params.id, error: error?.message });
+    return res.status(502).json({ status: 'error', message: 'Download size is unavailable.' });
+  }
+});
+
+router.get('/movies/moviebox/download/:id', async (req, res) => {
+  const query = new URLSearchParams({
+    season: String(Number(req.query.season) || 1),
+    episode: String(Number(req.query.episode) || 1),
+    quality: String(req.query.quality || '720p'),
+    title: String(req.query.title || 'Movie').slice(0, 120),
+  });
+  let upstream;
+  try {
+    upstream = await requestMovieBoxService(`/download/${encodeURIComponent(req.params.id)}?${query}`);
+    const responseMetadata = getMovieBoxDownloadResponseMetadata(upstream);
+    if (!upstream.ok || !upstream.body) {
+      logger.warn('[MovieBox] Download response unavailable', {
+        titleId: req.params.id,
+        quality: query.get('quality'),
+        season: query.get('season'),
+        episode: query.get('episode'),
+        ...responseMetadata,
+      });
+      const body = await upstream.text();
+      let message = 'MovieBox could not provide this download.';
+      try { message = JSON.parse(body)?.detail || message; } catch {}
+      return res.status(upstream.status || 502).json({ status: 'error', message });
+    }
+
+    logger.info('[MovieBox] Download response received', {
+      titleId: req.params.id,
+      quality: query.get('quality'),
+      season: query.get('season'),
+      episode: query.get('episode'),
+      ...responseMetadata,
+    });
+
+    res.status(upstream.status);
+    for (const header of ['content-type', 'content-length', 'content-disposition', 'content-range', 'accept-ranges']) {
+      const value = upstream.headers.get(header);
+      if (value) res.setHeader(header, value);
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const bodyStream = Readable.fromWeb(upstream.body);
+    bodyStream.on('error', (error) => {
+      logger.warn('[MovieBox] Download stream interrupted', { titleId: req.params.id, error: error?.message });
+      if (!res.headersSent) res.status(502);
+      res.end();
+    });
+    req.on('aborted', () => bodyStream.destroy(new Error('Client cancelled MovieBox download.')));
+    res.on('close', () => {
+      if (!res.writableEnded) bodyStream.destroy(new Error('Client closed MovieBox download.'));
+    });
+    bodyStream.pipe(res);
+  } catch (error) {
+    logger.error('[MovieBox] Download proxy failed', { titleId: req.params.id, error: error?.message });
+    if (!res.headersSent) res.status(502).json({ status: 'error', message: 'MovieBox download failed.' });
+    else res.end();
   }
 });
 
@@ -605,7 +1283,6 @@ router.get('/movies/series/:tmdbId/seasons/:season', async (req, res) => {
   }
 });
 
-// 4. Fetch Video Stream URL (Movie or Series Episode)
 // 4. Fetch Video Stream URL (Movie or Series Episode)
 router.get('/movies/streams/:id', async (req, res) => {
   const { id } = req.params;
@@ -814,51 +1491,336 @@ router.get('/movies/titles/:id/related', async (req, res) => {
   }
 });
 
-// GET /api/movies/search?query=...&genre=...
-router.get('/movies/search', async (req, res) => {
-  const { query = '', genre = '' } = req.query;
-  const cleanQuery = query.trim().toLowerCase();
-  const cleanGenre = genre === 'All' ? '' : genre.trim().toLowerCase();
+// Standard TMDB Genre ID to Name Mapping
+const TMDB_GENRE_MAP = {
+  28: 'action',
+  12: 'adventure',
+  16: 'animation',
+  35: 'comedy',
+  80: 'crime',
+  99: 'documentary',
+  18: 'drama',
+  10751: 'family',
+  14: 'fantasy',
+  36: 'history',
+  27: 'horror',
+  10402: 'music',
+  9648: 'mystery',
+  10749: 'romance',
+  878: 'sci-fi',
+  10770: 'tv movie',
+  53: 'thriller',
+  10752: 'war',
+  37: 'western',
+  10759: 'action',
+  10762: 'family',
+  10765: 'sci-fi',
+  10768: 'war',
+};
 
-  const cacheKey = `moviezone:search:q=${cleanQuery}:g=${cleanGenre}`;
+// Helper function for multi-genre matching (supporting "Drama, Crime", "Sci-Fi & Fantasy", arrays, and TMDB IDs)
+function itemMatchesGenre(item, targetGenre) {
+  if (!targetGenre) return true;
+  const target = targetGenre.trim().toLowerCase();
+  if (!target || target === 'all') return true;
+
+  const rawGenre = item?.genre ?? item?.genres ?? item?.genre_ids ?? item?.genreIds;
+  if (!rawGenre) return false;
+
+  const tokens = [];
+
+  const addToken = (token) => {
+    if (token == null) return;
+    const clean = String(token).trim().toLowerCase();
+    if (!clean) return;
+    tokens.push(clean);
+    const num = Number(clean);
+    if (!isNaN(num) && TMDB_GENRE_MAP[num]) {
+      tokens.push(TMDB_GENRE_MAP[num]);
+    }
+  };
+
+  const processValue = (val) => {
+    if (val == null) return;
+    if (typeof val === 'number') {
+      addToken(val);
+    } else if (typeof val === 'string') {
+      const parts = val.split(/[,/|•&]+/).map((p) => p.trim()).filter(Boolean);
+      for (const part of parts) {
+        addToken(part);
+      }
+    } else if (typeof val === 'object' && val !== null) {
+      if (val.name) processValue(val.name);
+      if (val.id) processValue(val.id);
+    }
+  };
+
+  if (Array.isArray(rawGenre)) {
+    rawGenre.forEach(processValue);
+  } else {
+    processValue(rawGenre);
+  }
+
+  return tokens.some((token) => {
+    if (token === target) return true;
+    if (token.includes(target) || target.includes(token)) return true;
+    if ((target === 'sci-fi' || target === 'science fiction') && (token.includes('sci-fi') || token.includes('science fiction'))) {
+      return true;
+    }
+    return false;
+  });
+}
+
+function itemHasExactKDramaTag(item) {
+  const tokens = [];
+
+  const collect = (value) => {
+    if (value == null) return;
+    if (Array.isArray(value)) {
+      value.forEach(collect);
+      return;
+    }
+    if (typeof value === 'object') {
+      if (value.name != null) collect(value.name);
+      if (value.id != null) collect(value.id);
+      return;
+    }
+    if (typeof value === 'string') {
+      value.split(/[,/|•&]+/).forEach((part) => tokens.push(part.trim().toLowerCase()));
+      return;
+    }
+    tokens.push(String(value).trim().toLowerCase());
+  };
+
+  collect(item?.genre);
+  collect(item?.genres);
+  collect(item?.genre_ids);
+  collect(item?.genreIds);
+  return tokens.some((token) => token === 'k-drama' || token === 'kdrama');
+}
+
+// Convert numeric genre IDs or comma-delimited strings to human-readable names for API consumers
+function normalizeItemGenre(item) {
+  if (!item || typeof item !== 'object') return item;
+  const rawGenre = item.genre ?? item.genres ?? item.genre_ids ?? item.genreIds;
+  if (!rawGenre) return item;
+
+  const names = [];
+
+  const addName = (val) => {
+    if (val == null) return;
+    if (typeof val === 'number') {
+      if (TMDB_GENRE_MAP[val]) names.push(TMDB_GENRE_MAP[val]);
+    } else if (typeof val === 'string') {
+      const parts = val.split(/[,/|•&]+/).map((p) => p.trim()).filter(Boolean);
+      for (const p of parts) {
+        const num = Number(p);
+        if (!isNaN(num) && TMDB_GENRE_MAP[num]) {
+          names.push(TMDB_GENRE_MAP[num]);
+        } else if (p.toLowerCase() !== 'all') {
+          names.push(p);
+        }
+      }
+    } else if (typeof val === 'object' && val !== null) {
+      if (val.name) addName(val.name);
+      else if (val.id) addName(val.id);
+    }
+  };
+
+  if (Array.isArray(rawGenre)) {
+    rawGenre.forEach(addName);
+  } else {
+    addName(rawGenre);
+  }
+
+  if (names.length > 0) {
+    const uniqueNames = [...new Set(names)].map(
+      (n) => n.charAt(0).toUpperCase() + n.slice(1)
+    );
+    item.genre = uniqueNames.join(', ');
+  }
+
+  return item;
+}
+
+// GET /api/movies/genres
+router.get('/movies/genres', async (req, res) => {
+  const cacheKey = 'moviezone:genres';
+  const TTL_GENRES = 24 * 60 * 60; // 24 Hours
 
   try {
-    // 1. Check Redis Cache
     const cachedData = await redis.get(cacheKey);
     if (cachedData) {
-      logger.info(`Serving search from Redis: q="${cleanQuery}", g="${cleanGenre}"`);
       return res.status(200).json(JSON.parse(cachedData));
     }
 
+    const response = await fetch(`${MOVIEZONE_BASE_URL}/genres`, {
+      headers: { 'X-API-Key': MOVIEZONE_API_KEY },
+    });
+
+    let genres = [];
+    if (response.ok) {
+      const payload = await response.json();
+      genres = payload.data?.genres || payload.genres || [];
+    }
+
+    // Default fallback if API returned empty
+    if (!Array.isArray(genres) || genres.length === 0) {
+      genres = [
+        'action', 'adventure', 'animation', 'comedy', 'crime', 'documentary',
+        'drama', 'family', 'fantasy', 'history', 'horror', 'music',
+        'mystery', 'romance', 'sci-fi', 'thriller', 'war', 'western',
+      ];
+    }
+
+    const responsePayload = {
+      status: 'success',
+      success: true,
+      data: { genres },
+    };
+
+    await redis.set(cacheKey, JSON.stringify(responsePayload), 'EX', TTL_GENRES);
+    return res.status(200).json(responsePayload);
+  } catch (error) {
+    logger.error('Error fetching genres:', error);
+    return res.status(200).json({
+      status: 'success',
+      success: true,
+      data: {
+        genres: [
+          'action', 'adventure', 'animation', 'comedy', 'crime', 'documentary',
+          'drama', 'family', 'fantasy', 'history', 'horror', 'music',
+          'mystery', 'romance', 'sci-fi', 'thriller', 'war', 'western',
+        ],
+      },
+    });
+  }
+});
+
+// GET /api/movies/search?q=...&genre=...
+router.get('/movies/search', async (req, res) => {
+  const queryParam = req.query.q || req.query.query || '';
+  const genreParam = req.query.genre || '';
+
+  const cleanQuery = String(queryParam).trim().toLowerCase();
+  const cleanGenre = String(genreParam).trim().toLowerCase() === 'all' ? '' : String(genreParam).trim().toLowerCase();
+  const isKDramaRequest = cleanGenre === 'k-drama' || cleanGenre === 'kdrama';
+  const offsetValue = Number.parseInt(String(req.query.offset ?? '0'), 10);
+  const limitValue = Number.parseInt(String(req.query.limit ?? '18'), 10);
+  const offset = Number.isFinite(offsetValue) ? Math.max(0, offsetValue) : 0;
+  const limit = Number.isFinite(limitValue) ? Math.min(18, Math.max(1, limitValue)) : 18;
+  const cacheKey = `moviezone:search:v3:q=${encodeURIComponent(cleanQuery)}:g=${encodeURIComponent(cleanGenre)}`;
+
+  try {
+    // Cache the complete filtered provider result. The client receives slices
+    // from this stable snapshot as it requests later batches.
+    const cachedData = await redis.get(cacheKey);
+    if (cachedData) {
+      const cachedItems = JSON.parse(cachedData);
+      if (Array.isArray(cachedItems)) {
+        const items = cachedItems.slice(offset, offset + limit);
+        const hasMore = offset + items.length < cachedItems.length;
+        return res.status(200).json({
+          status: 'success',
+          success: true,
+          data: {
+            items,
+            pagination: {
+              offset,
+              limit,
+              total: cachedItems.length,
+              hasMore,
+              nextOffset: hasMore ? offset + items.length : null,
+            },
+          },
+        });
+      }
+    }
+
     let searchList = [];
+    let providerReturnedItems = false;
 
-    // 2. Query MovieZone Partner Search API
-    if (cleanQuery || cleanGenre) {
-      let searchUrl = `${MOVIEZONE_BASE_URL}/search?`;
-      if (cleanQuery) searchUrl += `query=${encodeURIComponent(cleanQuery)}&`;
-      if (cleanGenre) searchUrl += `genre=${encodeURIComponent(cleanGenre)}`;
-
+    // 2. Query MovieZone Partner API
+    if (cleanQuery) {
+      // 2A. Search by title / keyword: GET /search?q=...&type=all
+      const searchUrl = `${MOVIEZONE_BASE_URL}/search?q=${encodeURIComponent(cleanQuery)}&type=all`;
       const response = await fetch(searchUrl, {
         headers: { 'X-API-Key': MOVIEZONE_API_KEY },
       });
 
       if (response.ok) {
         const payload = await response.json();
-        searchList =
+        const items =
+          payload.data?.items ||
           payload.data?.results ||
           payload.data?.subjects ||
-          payload.data?.trending ||
-          payload.data ||
-          payload.results ||
-          (Array.isArray(payload) ? payload : []);
+          payload.items ||
+          (Array.isArray(payload.data) ? payload.data : []);
+
+        if (Array.isArray(items) && items.length > 0) {
+          searchList = items;
+          providerReturnedItems = true;
+        }
+      }
+
+      // If user typed a genre name (e.g. "action", "western") and direct title search returned 0 items,
+      // attempt genre browsing as an intelligent query resolution
+      if (!providerReturnedItems) {
+        try {
+          const genreBrowseRes = await fetch(`${MOVIEZONE_BASE_URL}/genres/${encodeURIComponent(cleanQuery)}`, {
+            headers: { 'X-API-Key': MOVIEZONE_API_KEY },
+          });
+          if (genreBrowseRes.ok) {
+            const genreBrowsePayload = await genreBrowseRes.json();
+            const genreItems = genreBrowsePayload.data?.items || genreBrowsePayload.data || [];
+            if (Array.isArray(genreItems) && genreItems.length > 0) {
+              searchList = genreItems;
+              providerReturnedItems = true;
+            }
+          }
+        } catch {
+          // Ignore and continue
+        }
+      }
+
+      // If a genre pill was also selected, filter the search results by genre (multi-genre support)
+      if (cleanGenre && searchList.length > 0) {
+        searchList = isKDramaRequest
+          ? searchList.filter(itemHasExactKDramaTag)
+          : searchList.filter((item) => itemMatchesGenre(item, cleanGenre));
+      }
+    } else if (cleanGenre) {
+      // 2B. Browse by selected genre pill: GET /genres/:genre
+      const genreUrl = `${MOVIEZONE_BASE_URL}/genres/${encodeURIComponent(cleanGenre)}`;
+      const response = await fetch(genreUrl, {
+        headers: { 'X-API-Key': MOVIEZONE_API_KEY },
+      });
+
+      if (response.ok) {
+        const payload = await response.json();
+        const items =
+          payload.data?.items ||
+          payload.data?.results ||
+          (Array.isArray(payload.data) ? payload.data : []);
+
+        if (Array.isArray(items) && items.length > 0) {
+          searchList = items;
+          providerReturnedItems = true;
+        }
+      }
+
+      // K-drama is a strict source category: only explicit k-drama/kdrama
+      // genre tags qualify. Do not broaden it to generic Drama or the home feed.
+      if (isKDramaRequest) {
+        searchList = searchList.filter(itemHasExactKDramaTag);
+        providerReturnedItems = searchList.length > 0;
       }
     }
 
-    // 3. Fallback Layer: If provider API returned 0 items (e.g. for "action", "vikings", "aquaman")
-    if (!Array.isArray(searchList) || searchList.length === 0) {
-      logger.info(`Provider API returned empty for "${cleanQuery}". Executing fallback catalog filter...`);
+    // 3. Fallback Layer: Only execute if provider completely returned 0 items from the start
+    if (!providerReturnedItems && cleanQuery && !isKDramaRequest) {
+      logger.info(`Provider API returned empty for q="${cleanQuery}", g="${cleanGenre}". Executing fallback catalog filter...`);
 
-      // Fetch fresh or cached home catalog
       const homeRes = await fetch(`${MOVIEZONE_BASE_URL}/home`, {
         headers: { 'X-API-Key': MOVIEZONE_API_KEY },
       });
@@ -866,6 +1828,8 @@ router.get('/movies/search', async (req, res) => {
 
       const catalogPool = [
         ...(homePayload.data?.trending || []),
+        ...(homePayload.data?.movies || []),
+        ...(homePayload.data?.series || []),
         ...(homePayload.data?.recommendations || []),
         ...(homePayload.data?.continueWatching || []),
       ];
@@ -877,42 +1841,43 @@ router.get('/movies/search', async (req, res) => {
 
       searchList = uniqueCatalog.filter((item) => {
         const itemTitle = (item.title || item.name || '').toLowerCase();
-        const itemGenre = (item.genre || '').toLowerCase();
-        const itemOverview = (item.overview || item.description || '').toLowerCase();
-
-        // Check if query matches Title, Genre, or Overview description
+        // Search fallback remains title based, matching MovieZone's documented
+        // /search behavior instead of returning unrelated overview/genre hits.
         const matchesQuery = cleanQuery
-          ? itemTitle.includes(cleanQuery) ||
-            itemGenre.includes(cleanQuery) ||
-            itemOverview.includes(cleanQuery) ||
-            // Handle plural singular stem variations (e.g., "vikings" matches "viking")
-            cleanQuery.startsWith(itemTitle) ||
-            itemTitle.startsWith(cleanQuery.slice(0, 4))
+          ? itemTitle.includes(cleanQuery)
           : true;
 
-        // Check if selected chip genre matches
+        // Check if selected chip genre matches (multi-genre support)
         const matchesGenre = cleanGenre
-          ? itemGenre.includes(cleanGenre)
+          ? itemMatchesGenre(item, cleanGenre)
           : true;
 
         return matchesQuery && matchesGenre;
       });
     }
 
-    const responsePayload = {
+    const formattedList = searchList.map(normalizeItemGenre);
+    await redis.set(cacheKey, JSON.stringify(formattedList), 'EX', 15 * 60);
+    const items = formattedList.slice(offset, offset + limit);
+    const hasMore = offset + items.length < formattedList.length;
+
+    return res.status(200).json({
       status: 'success',
-      data: searchList,
-    };
-
-    // 4. Store in Redis for 15 mins
-    if (searchList.length > 0) {
-      await redis.set(cacheKey, JSON.stringify(responsePayload), 'EX', 15 * 60);
-    }
-
-    return res.status(200).json(responsePayload);
+      success: true,
+      data: {
+        items,
+        pagination: {
+          offset,
+          limit,
+          total: formattedList.length,
+          hasMore,
+          nextOffset: hasMore ? offset + items.length : null,
+        },
+      },
+    });
   } catch (error) {
     logger.error('Error in search route:', error);
-    return res.status(500).json({ status: 'error', message: 'Search execution failed' });
+    return res.status(500).json({ status: 'error', success: false, message: 'Search execution failed' });
   }
 });
 

@@ -31,7 +31,7 @@ async function startServer() {
         logger.info("Database connected successfully");
 
         if (SERVERENV === "development") {
-            await sequelize.sync({ alter: true });
+            await sequelize.sync({ alter: false });
             logger.info("Database synced (DEV mode)");
         }
 
