@@ -8,7 +8,8 @@ dotenv.config({ quiet: true });
 import cors from 'cors';
 import logger from "./config/logger.js";
 import { sequelize } from "./config/models.js";
-import routes from "./server/routes.js";
+// import routes from "./server/routes.js";
+import newroutes from "./server/newroutes.js";
 
 const app = express();
 const server = createServer(app);
@@ -18,7 +19,7 @@ const SERVERENV = process.env.NODE_ENV;
 app.use(cors());
 app.use(express.json());
 
-app.use('/api', routes);
+app.use('/api', newroutes);
 
 app.get('/', (req, res) => {
     res.send('Server is running');

@@ -1,6 +1,7 @@
 import winston from "winston";
 
 const logger = winston.createLogger({
+  // silent: !(process.env.NODE_ENV === 'development' && process.env.APP_LOG_ENABLED === 'false'),
   level: process.env.NODE_ENV === "development" ? "debug" : "info",
   format: winston.format.combine(
     winston.format.timestamp(),
